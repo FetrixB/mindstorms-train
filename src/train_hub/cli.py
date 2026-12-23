@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from collections import deque
 import json
 import os
 import re
@@ -96,12 +97,82 @@ def find_address() -> str:
     return "-".join(address[i:i+2] for i in range(0, 12, 2))
 
 
+def format_telemetry(payload: list) -> str:
+    def motor(port_index: int, label: str) -> str:
+        try:
+            values = payload[port_index][1]
+            speed, relative_degrees, pwm = values[0], values[1], values[3]
+            return f"{label} speed={speed}% angle={relative_degrees}deg pwm={pwm}%"
+        except (IndexError, TypeError):
+            return f"{label}=unavailable"
+
+    try:
+        reflected = payload[2][1][0]
+        sensor = f"C reflected={reflected}"
+    except (IndexError, TypeError):
+        sensor = "C=unavailable"
+    return f"{motor(0, 'A')}; {motor(1, 'B')}; {sensor}"
+
+
+def monitor(hub: "Hub", duration: float, interval: float) -> bool:
+    """Log runtime errors and port telemetry after a program starts."""
+    duration_text = "until Ctrl-C" if duration == 0 else f"for {duration:g}s"
+    print(f"Monitoring hub telemetry {duration_text} (Ctrl-C stops monitoring; program keeps running).")
+    deadline = None if duration == 0 else time.monotonic() + duration
+    last_sample = float("-inf")
+    sample_count = 0
+    state_seen = False
+    try:
+        while deadline is None or time.monotonic() < deadline:
+            now = time.monotonic()
+            wait = 0.25 if deadline is None else min(0.25, max(0, deadline - now))
+            event = hub.next_event(wait)
+            if event is None:
+                continue
+            method = event.get("m")
+            payload = event.get("p", [])
+            if method == "user_program_error":
+                print("Hub reported a program error:", file=sys.stderr)
+                if len(payload) > 3:
+                    try:
+                        print(base64.b64decode(payload[3]).decode(errors="replace"), file=sys.stderr)
+                    except (ValueError, TypeError):
+                        print(payload[3], file=sys.stderr)
+                else:
+                    print(json.dumps(event), file=sys.stderr)
+                if len(payload) > 4:
+                    try:
+                        print("Program source context:", file=sys.stderr)
+                        print(base64.b64decode(payload[4]).decode(errors="replace"), file=sys.stderr)
+                    except (ValueError, TypeError):
+                        pass
+                return False
+            if method == 12:
+                print(f"Hub program state: {json.dumps(payload)}")
+                state_seen = True
+                continue
+            if method != 0 or not isinstance(payload, list):
+                continue
+            if now - last_sample >= interval:
+                sample_count += 1
+                print(f"Telemetry {sample_count}: {format_telemetry(payload)}")
+                last_sample = now
+    except KeyboardInterrupt:
+        print("Monitoring stopped; hub program keeps running.")
+    if sample_count == 0:
+        print("No port telemetry received during the monitor window.")
+    elif not state_seen:
+        print("No explicit program state event received; port telemetry was still observed.")
+    return True
+
+
 class Hub:
     def __init__(self, port: str | None, timeout: float = 10, address: str | None = None):
         self.connection = (serial.Serial(port, baudrate=115200, timeout=0.2, write_timeout=timeout)
                            if port else BluetoothConnection(address or find_address(), timeout))
         self.timeout = timeout
         self._buffer = bytearray()
+        self._events: deque[dict] = deque(maxlen=256)
 
     def close(self) -> None:
         self.connection.close()
@@ -121,6 +192,8 @@ class Hub:
             except (ValueError, UnicodeDecodeError):
                 continue
             if not isinstance(response, dict) or response.get("i") != message_id:
+                if isinstance(response, dict):
+                    self._events.append(response)
                 continue
             if "e" in response:
                 try:
@@ -132,6 +205,24 @@ class Hub:
                 return response["r"]
             raise HubError(f"Unexpected response to {method}: {response}")
         raise HubError(f"Timed out waiting for {method}. Check that the hub is on, uses LEGO firmware, and is not connected to another app.")
+
+    def next_event(self, timeout: float) -> dict | None:
+        """Return the next unsolicited hub event, or None when the wait expires."""
+        if self._events:
+            return self._events.popleft()
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            line = self._read_line(deadline)
+            start = line.find(b"{")
+            if start < 0:
+                continue
+            try:
+                event = json.loads(line[start:])
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if isinstance(event, dict):
+                return event
+        return None
 
     def _read_line(self, deadline: float) -> bytes:
         while time.monotonic() < deadline:
@@ -175,10 +266,18 @@ def main() -> int:
     run.add_argument("file", type=Path, nargs="?", default=Path("programs/main.py"), help="Hub program (default: programs/main.py)")
     run.add_argument("--slot", type=int, required=True, choices=range(20))
     run.add_argument("--force", action="store_true", help="Replace an occupied slot")
+    run.add_argument("--monitor-seconds", type=float, default=10,
+                     help="Seconds to log hub telemetry after starting (0 means until Ctrl-C; default: 10)")
+    run.add_argument("--monitor-interval", type=float, default=1,
+                     help="Seconds between telemetry log lines (default: 1)")
     commands.add_parser("stop", help="Stop the running hub program")
     args = parser.parse_args()
     if args.timeout <= 0:
         parser.error("--timeout must be positive")
+    if args.command == "run" and args.monitor_seconds < 0:
+        parser.error("--monitor-seconds cannot be negative")
+    if args.command == "run" and args.monitor_interval <= 0:
+        parser.error("--monitor-interval must be positive")
     try:
         if args.command == "run" and args.file.suffix.lower() != ".py":
             raise HubError("The program must be a .py file.")
@@ -195,6 +294,8 @@ def main() -> int:
                 hub.upload(args.file, args.slot, args.force)
                 hub.request("program_execute", {"slotid": args.slot})
                 print(f"Uploaded {args.file} and started slot {args.slot}.")
+                if not monitor(hub, args.monitor_seconds, args.monitor_interval):
+                    return 1
         finally:
             hub.close()
     except (HubError, OSError, serial.SerialException, KeyError, TimeoutError) as exc:

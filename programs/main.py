@@ -15,11 +15,13 @@ track_sensor = ColorSensor('C')
 # Tune these values to match the color and brightness of the track.
 TARGET = 27.0
 KP = 0.8
-KI = 0.01
-KD = 0.008
-BASE_SPEED = 37
-MAX_STEERING = 7
+KI = 0.005
+KD = 0.012
+BASE_SPEED = 36
+MAX_STEERING = 20
 DIRECTION = -1
+LOST_LINE_LIGHT = 42
+FOUND_LINE_LIGHT = 36
 LOOP_DELAY = 0.01
 
 # We Wish You a Merry Christmas (MIDI notes, duration, pause).
@@ -45,7 +47,8 @@ SONG = [
 integral = 0.0
 last_error = 0.0
 filtered_derivative = 0.0
-last_turn_direction = 1
+line_return_side = 1  # +1: turn toward A; -1: turn toward B.
+line_lost = False
 last_control_time = time.ticks_ms()
 
 song_index = 0
@@ -61,30 +64,52 @@ while True:
         dt = 0.02
     last_control_time = now
 
-    # Follow the dark rail line. PID correction controls the train's steering.
+    # Continuously steer from reflected-light error.
     light = track_sensor.get_reflected_light()
+    if not line_lost and light > LOST_LINE_LIGHT:
+        line_lost = True
+    elif line_lost and light < FOUND_LINE_LIGHT:
+        line_lost = False
+
     error = TARGET - light
-    integral += error * dt
-    integral = max(-20, min(20, integral))
-
     raw_derivative = (error - last_error) / dt
-    filtered_derivative = 0.7 * filtered_derivative + 0.3 * raw_derivative
-    correction = KP * error + KI * integral + KD * filtered_derivative
+    filtered_derivative = 0.8 * filtered_derivative + 0.2 * raw_derivative
 
-    steering = int(DIRECTION * correction)
-    steering = max(-MAX_STEERING, min(MAX_STEERING, steering))
+    candidate_integral = max(-20, min(20, integral + error * dt))
+    candidate_steering = DIRECTION * (
+        KP * error + KI * candidate_integral + KD * filtered_derivative
+    )
+    # Anti-windup: integrate only when unsaturated or when error pulls steering
+    # back toward the usable range.
+    if (abs(candidate_steering) <= MAX_STEERING or
+            candidate_steering * DIRECTION * error < 0):
+        integral = candidate_integral
 
-    # Remember which way to search if the sensor moves onto the bright floor.
-    if abs(steering) >= 2:
-        last_turn_direction = 1 if steering > 0 else -1
-    if light > 55:
-        steering = last_turn_direction * MAX_STEERING
+    steering = DIRECTION * (
+        KP * error + KI * integral + KD * filtered_derivative
+    )
+    steering = max(-MAX_STEERING, min(MAX_STEERING, int(steering)))
 
-    speed = BASE_SPEED
-    # The polarity test showed A+/B- drives backward, so invert both for forward.
-    # Keep the inner wheel at 30% while steering so it still turns under load.
-    motor_a.pwm(-max(30, min(100, speed - steering)))
-    motor_b.pwm(max(30, min(100, speed + steering)))
+    # Keep the last valid direction toward the line before entering the bright floor.
+    if not line_lost and light < LOST_LINE_LIGHT and abs(steering) >= 3:
+        line_return_side = 1 if steering > 0 else -1
+
+    if line_lost:
+        # A single sensor cannot tell left from right on blank floor. Use the
+        # last signed PID correction as the estimate, and search with a forward arc.
+        if line_return_side > 0:
+            motor_a.pwm(-30)
+            motor_b.pwm(50)
+        else:
+            motor_a.pwm(-50)
+            motor_b.pwm(30)
+        integral = 0.0
+        filtered_derivative = 0.0
+    else:
+        speed = BASE_SPEED - int(abs(steering) * 0.25)
+        # A+/B- drives backward; reverse both and keep the inner wheel powered.
+        motor_a.pwm(-max(30, min(100, speed - steering)))
+        motor_b.pwm(max(30, min(100, speed + steering)))
     last_error = error
 
     # Play the song without blocking track following between notes.

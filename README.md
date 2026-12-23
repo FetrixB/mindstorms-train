@@ -21,3 +21,5 @@ make run
 ```
 
 This uploads and starts the program in slot 1, replacing anything already there. Use `make run SLOT=2` for another slot, and `make stop` to stop a running program. Run `make help` for more options.
+
+After starting the program, `make run` logs hub telemetry for 10 seconds by default, including motor speed, encoder angle, PWM, and the color sensor's reflected-light reading. Set `MONITOR_SECONDS=0` to keep monitoring until Ctrl-C; this stops the monitor but leaves the hub program running. Use `MONITOR_INTERVAL=0.5` to change the log interval.

@@ -5,11 +5,13 @@ SLOT ?= 1
 PROGRAM ?= programs/main.py
 HUB_ARGS ?=
 RUN_ARGS ?=
+MONITOR_SECONDS ?= 10
+MONITOR_INTERVAL ?= 1
 
 .PHONY: help setup info list run stop check
 
 help: ## Show available commands
-	@awk 'BEGIN {FS = ":.*## "; print "Usage: make <target> [SLOT=1] [PROGRAM=...] [HUB_ARGS=...] [RUN_ARGS=...]\n"} /^[a-zA-Z_-]+:.*## / {printf "  %-10s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
+	@awk 'BEGIN {FS = ":.*## "; print "Usage: make <target> [SLOT=1] [PROGRAM=...] [HUB_ARGS=...] [RUN_ARGS=...] [MONITOR_SECONDS=10] [MONITOR_INTERVAL=1]\n"} /^[a-zA-Z_-]+:.*## / {printf "  %-10s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
 setup: ## Install project dependencies
 	$(UV) sync
@@ -21,7 +23,7 @@ list: ## List programs stored on the hub
 	$(UV) run train-hub $(HUB_ARGS) list
 
 run: ## Upload and start PROGRAM in SLOT, replacing any existing program there
-	$(UV) run train-hub $(HUB_ARGS) run $(PROGRAM) --slot $(SLOT) --force $(RUN_ARGS)
+	$(UV) run train-hub $(HUB_ARGS) run $(PROGRAM) --slot $(SLOT) --force --monitor-seconds $(MONITOR_SECONDS) --monitor-interval $(MONITOR_INTERVAL) $(RUN_ARGS)
 
 stop: ## Stop the running hub program
 	$(UV) run train-hub $(HUB_ARGS) stop
