@@ -1,0 +1,19 @@
+[project]
+name = "mindstorms-train"
+version = "0.1.0"
+description = "Run LEGO MINDSTORMS Robot Inventor Python programs on a hub"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "pyserial>=3.5,<4",
+]
+
+[project.scripts]
+train-hub = "train_hub.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/train_hub"]
